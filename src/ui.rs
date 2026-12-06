@@ -93,6 +93,43 @@ fn duration_label(minutes: u32) -> String {
     }
 }
 
+/// How long a connection has been open, compact: `42 s`, `3 min`, `2 h 5 min`.
+fn age_label(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The hover text for one connection on the Network tab: program, user, addresses and age.
+fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> String {
+    let process = match &conn.process {
+        Process::Known {
+            pid, image, user, ..
+        } => {
+            let user = if user.is_empty() { "unknown" } else { user };
+            format!("{image}\nPID {pid} · user {user}")
+        }
+        Process::Unknown(why) => format!("Process unknown ({why})"),
+    };
+    let host = conn
+        .hostname
+        .as_deref()
+        .unwrap_or("no hostname in the DNS cache");
+    let seen = if conn.first_seen {
+        "First connection from this program to this host since Gatewizz started"
+    } else {
+        "Seen before since Gatewizz started"
+    };
+    format!(
+        "{process}\n{} → {} ({host})\nOpen for {} (counted from when Gatewizz first saw it)\n{seen}",
+        conn.local,
+        conn.remote,
+        age_label(secs)
+    )
+}
+
 /// Connections grouped by program for the Network tab, programs sorted by name. `filter` matches the program, the
 /// hostname or the IP, ignoring case.
 fn network_groups<'a>(
@@ -189,8 +226,8 @@ mod app {
     };
 
     use super::{
-        TrayState, countdown, destination, duration_label, icon_rgba, network_groups, process_ids,
-        program, prompt_scope, unknown_label,
+        TrayState, age_label, connection_details, countdown, destination, duration_label,
+        icon_rgba, network_groups, process_ids, program, prompt_scope, unknown_label,
     };
     use crate::approve::{Approvals, Held, Verdict, Window};
     use crate::connections::{Direction, Live};
@@ -2541,83 +2578,97 @@ mod app {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (name, list) in &groups {
-                        card()
-                            .inner_margin(pad(SPACE_L, SPACE_M))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).font(semibold(SUBHEAD)).color(colors().text));
+                        card().inner_margin(pad(SPACE_L, SPACE_M)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(name)
+                                        .font(semibold(SUBHEAD))
+                                        .color(colors().text),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{}", list.len()))
+                                        .font(mono(SMALL))
+                                        .color(colors().subtle),
+                                );
+                                // Several instances of one program share a group; name the PID only
+                                // when there is one.
+                                let label = match process_ids(list).as_slice() {
+                                    [] => None,
+                                    [pid] => Some(format!("PID {pid}")),
+                                    pids => Some(format!("{} processes", pids.len())),
+                                };
+                                if let Some(label) = label {
                                     ui.label(
-                                        RichText::new(format!("{}", list.len()))
-                                            .font(mono(SMALL))
+                                        RichText::new(label)
+                                            .font(mono(CAPTION))
                                             .color(colors().subtle),
                                     );
-                                    // Several instances of one program share a group; name the PID only
-                                    // when there is one.
-                                    let label = match process_ids(list).as_slice() {
-                                        [] => None,
-                                        [pid] => Some(format!("PID {pid}")),
-                                        pids => Some(format!("{} processes", pids.len())),
-                                    };
-                                    if let Some(label) = label {
-                                        ui.label(
-                                            RichText::new(label).font(mono(CAPTION)).color(colors().subtle),
-                                        );
-                                    }
-                                });
-                                ui.add_space(SPACE_S);
-                                for conn in list {
-                                    // Scale the two long fields to the available width instead of
-                                    // reserving 500 px even when the window is at its minimum size.
-                                    let row_width = ui.available_width();
-                                    let host_width = (row_width * 0.38).clamp(140.0, 280.0);
-                                    let remote_width = (row_width * 0.30).clamp(120.0, 220.0);
-                                    ui.horizontal(|ui| {
-                                        let host = conn
-                                            .hostname
-                                            .clone()
-                                            .unwrap_or_else(|| conn.remote.ip().to_string());
-                                        dot(
-                                            ui,
-                                            if conn.first_seen { colors().amber } else { colors().green },
-                                            3.5,
-                                        );
-                                        ui.add_sized(
-                                            [host_width, 20.0],
-                                            egui::Label::new(
-                                                RichText::new(host).size(BODY).color(colors().text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add_sized(
-                                            [remote_width, 20.0],
-                                            egui::Label::new(
-                                                RichText::new(conn.remote.to_string())
-                                                    .font(mono(SMALL))
-                                                    .color(colors().muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.label(
-                                            RichText::new(match conn.direction {
-                                                Direction::Outbound => "TCP out",
-                                                Direction::Inbound => "TCP in",
-                                            })
-                                            .size(SMALL)
-                                            .color(colors().subtle),
-                                        );
-                                        if conn.first_seen {
-                                            badge(ui, "New", colors().amber);
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(if conn.first_seen {
-                                        "First connection from this program to this host since Gatewizz started"
-                                    } else {
-                                        "Seen before since Gatewizz started"
-                                    });
                                 }
                             });
+                            ui.add_space(SPACE_S);
+                            for conn in list {
+                                // Scale the two long fields to the available width instead of
+                                // reserving 500 px even when the window is at its minimum size.
+                                let row_width = ui.available_width();
+                                let host_width = (row_width * 0.38).clamp(140.0, 280.0);
+                                let remote_width = (row_width * 0.30).clamp(120.0, 220.0);
+                                let age = conn.opened.elapsed().as_secs();
+                                ui.horizontal(|ui| {
+                                    let host = conn
+                                        .hostname
+                                        .clone()
+                                        .unwrap_or_else(|| conn.remote.ip().to_string());
+                                    dot(
+                                        ui,
+                                        if conn.first_seen {
+                                            colors().amber
+                                        } else {
+                                            colors().green
+                                        },
+                                        3.5,
+                                    );
+                                    ui.add_sized(
+                                        [host_width, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(host).size(BODY).color(colors().text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add_sized(
+                                        [remote_width, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(conn.remote.to_string())
+                                                .font(mono(SMALL))
+                                                .color(colors().muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(match conn.direction {
+                                            Direction::Outbound => "TCP out",
+                                            Direction::Inbound => "TCP in",
+                                        })
+                                        .size(SMALL)
+                                        .color(colors().subtle),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "from :{} · {}",
+                                            conn.local.port(),
+                                            age_label(age)
+                                        ))
+                                        .font(mono(SMALL))
+                                        .color(colors().subtle),
+                                    );
+                                    if conn.first_seen {
+                                        badge(ui, "New", colors().amber);
+                                    }
+                                })
+                                .response
+                                .on_hover_text(connection_details(conn, age));
+                            }
+                        });
                         ui.add_space(SPACE_S);
                     }
                 });
@@ -3242,6 +3293,7 @@ mod tests {
                 image: image.into(),
                 user: String::new(),
             },
+            local: "192.168.1.2:50000".parse().unwrap(),
             remote: remote.parse().unwrap(),
             hostname: host.map(str::to_string),
             direction: crate::connections::Direction::Outbound,
@@ -3334,6 +3386,31 @@ mod tests {
         assert_eq!(countdown(Duration::from_secs(0)), "0:00");
         assert_eq!(countdown(Duration::from_millis(9_900)), "0:09");
         assert_eq!(countdown(Duration::from_secs(102)), "1:42");
+    }
+
+    #[test]
+    fn age_label_reads_naturally() {
+        assert_eq!(age_label(0), "0 s");
+        assert_eq!(age_label(59), "59 s");
+        assert_eq!(age_label(60), "1 min");
+        assert_eq!(age_label(3599), "59 min");
+        assert_eq!(age_label(3600 + 5 * 60 + 9), "1 h 5 min");
+    }
+
+    #[test]
+    fn connection_details_names_program_user_and_both_ends() {
+        let text = connection_details(
+            &conn(
+                r"C:\Apps\curl.exe",
+                Some("example.com"),
+                "93.184.216.34:443",
+            ),
+            75,
+        );
+        assert!(text.contains(r"C:\Apps\curl.exe"));
+        assert!(text.contains("PID 1 · user unknown"));
+        assert!(text.contains("192.168.1.2:50000 → 93.184.216.34:443 (example.com)"));
+        assert!(text.contains("Open for 1 min"));
     }
 
     #[test]
