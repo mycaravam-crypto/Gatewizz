@@ -213,6 +213,8 @@ pub struct LiveConnection {
     pub opened: Instant,
     /// Bytes (sent, received) by the program since Gatewizz saw the connection; `None` when the byte trace is off.
     pub bytes: Option<(u64, u64)>,
+    /// Country and network owner of the remote address; `None` when the IP databases are not installed.
+    pub geo: Option<crate::geo::Geo>,
 }
 
 /// What the sampler last saw, shared with the UI.
@@ -228,6 +230,10 @@ pub struct LiveState {
     pub dns_error: Option<String>,
     /// Why byte counts are unavailable (usually: Gatewizz is not running as administrator).
     pub bytes_error: Option<String>,
+    /// Whether the IP databases are loaded (the tab then credits DB-IP, as its licence asks).
+    pub geo_on: bool,
+    /// Why an installed IP database could not be read.
+    pub geo_error: Option<String>,
     pub sampled: Option<Instant>,
 }
 
@@ -335,6 +341,7 @@ impl Tracker {
                 first_seen,
                 opened: now,
                 bytes: None,
+                geo: None,
             };
             if let Some(suppressed) = self.limiter.check(&key, ConnectionState::Opened, now) {
                 events.push(event(&conn, ConnectionState::Opened, suppressed, time));
@@ -430,6 +437,16 @@ pub fn start(
             false
         }
     };
+    // So are country and network owner: without the DB-IP files next to the executable the tab simply omits them.
+    let geo = match crate::geo::Db::installed() {
+        Ok(db) => db,
+        Err(e) => {
+            live.0.lock().unwrap_or_else(|e| e.into_inner()).geo_error =
+                Some(format!("Country and network are unavailable: {e}"));
+            None
+        }
+    };
+    live.0.lock().unwrap_or_else(|e| e.into_inner()).geo_on = geo.is_some();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("monitor".into())
@@ -498,6 +515,11 @@ pub fn start(
                                 .collect();
                             for (conn, total) in list.iter_mut().zip(crate::etw::totals(&pairs)) {
                                 conn.bytes = Some(total);
+                            }
+                        }
+                        if let Some(db) = &geo {
+                            for conn in &mut list {
+                                conn.geo = Some(db.lookup(conn.remote.ip()));
                             }
                         }
                         live.set(list, None, dns_error.clone(), now);

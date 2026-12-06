@@ -75,6 +75,12 @@ jobs:
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           "GATEWIZZ_WINDIVERT_DIR=$(Join-Path $env:RUNNER_TEMP 'WinDivert-2.2.2-A\x64')" >> $env:GITHUB_ENV
+      # DB-IP Lite (CC BY 4.0) for the Network tab's country and network owner: this month's edition, shipped as
+      # release assets that the installer verifies like the executable. The tests below open them.
+      - name: Fetch DB-IP Lite
+        run: |
+          .github/scripts/fetch-dbip.sh "$RUNNER_TEMP/geo"
+          echo "GATEWIZZ_GEO_DIR=$(cygpath -w "$RUNNER_TEMP/geo")" >> "$GITHUB_ENV"
       - name: Test and build release
         run: |
           cargo test --release
@@ -88,6 +94,8 @@ jobs:
           wd="$(cygpath -u "$GATEWIZZ_WINDIVERT_DIR")"
           cp "$wd/WinDivert.dll" "$wd/WinDivert64.sys" dist/
           cp "$wd/../LICENSE" dist/WinDivert-LICENSE.txt
+          geo="$(cygpath -u "$GATEWIZZ_GEO_DIR")"
+          cp "$geo/dbip-country-lite.mmdb" "$geo/dbip-asn-lite.mmdb" "$geo/DBIP-LICENSE.txt" dist/
           cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

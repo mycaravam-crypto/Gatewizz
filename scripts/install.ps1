@@ -6,6 +6,10 @@
 # (an existing configuration is never overwritten) and validates it.
 # No administrator rights are needed.
 #
+# It also installs the DB-IP Lite country and ASN databases (CC BY 4.0) attached
+# to the release, verified the same way, next to gatewizz.exe; the Network tab
+# uses them offline to show each connection's country and network owner.
+#
 # -WithWinDivert also installs WinDivert.dll, WinDivert64.sys and their licence
 # (WinDivert 2.2.2-A, attached to every release, verified the same way) next to
 # gatewizz.exe. The connection firewall needs them only for `[firewall] hold`
@@ -109,6 +113,16 @@ try {
         -Wait -PassThru -NoNewWindow
     if ($validation.ExitCode -ne 0) {
         throw "Configuration validation failed (exit code $($validation.ExitCode)). Review $configPath before starting Gatewizz."
+    }
+
+    # DB-IP Lite (CC BY 4.0) for the Network tab's country and network owner; older releases have none.
+    $geoFiles = 'dbip-country-lite.mmdb', 'dbip-asn-lite.mmdb', 'DBIP-LICENSE.txt'
+    if (@($release.assets | Where-Object { $geoFiles -contains $_.name }).Count -eq $geoFiles.Count) {
+        foreach ($name in $geoFiles) {
+            $file = Get-VerifiedAsset $release $name $downloadSums $tempDir
+            Move-Item -LiteralPath $file -Destination (Join-Path $installDir $name) -Force
+        }
+        Write-Host "IP databases (DB-IP Lite) installed next to gatewizz.exe."
     }
 
     if ($WithWinDivert) {

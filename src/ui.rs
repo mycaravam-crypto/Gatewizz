@@ -123,7 +123,30 @@ fn connection_summary(conn: &crate::connections::LiveConnection, secs: u64) -> S
     if let Some((sent, received)) = conn.bytes {
         s += &format!(" · ↑{} ↓{}", bytes_label(sent), bytes_label(received));
     }
+    if let Some(country) = conn.geo.as_ref().and_then(|g| g.country.as_deref()) {
+        s += &format!(" · {country}");
+    }
     s
+}
+
+/// The hover line for country and network owner, e.g. `United States (US) · AS13335 Cloudflare, Inc.`.
+fn geo_details(geo: Option<&crate::geo::Geo>) -> String {
+    let Some(geo) = geo else {
+        return "Country and network: IP databases not installed (run the installer again)".into();
+    };
+    let country = match (&geo.country_name, &geo.country) {
+        (Some(name), Some(code)) => format!("{name} ({code})"),
+        (None, Some(code)) => code.clone(),
+        (Some(name), None) => name.clone(),
+        (None, None) => "unknown country".into(),
+    };
+    let network = match (geo.asn, &geo.org) {
+        (Some(asn), Some(org)) => format!("AS{asn} {org}"),
+        (Some(asn), None) => format!("AS{asn}"),
+        (None, Some(org)) => org.clone(),
+        (None, None) => "unknown network".into(),
+    };
+    format!("{country} · {network}")
 }
 
 /// The hover text for one connection on the Network tab: program, user, addresses and age.
@@ -155,15 +178,16 @@ fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> S
         None => "Bytes: start Gatewizz as administrator to count them".into(),
     };
     format!(
-        "{process}\n{} → {} ({host})\nOpen for {} (counted from when Gatewizz first saw it)\n{bytes}\n{seen}",
+        "{process}\n{} → {} ({host})\n{}\nOpen for {} (counted from when Gatewizz first saw it)\n{bytes}\n{seen}",
         conn.local,
         conn.remote,
+        geo_details(conn.geo.as_ref()),
         age_label(secs)
     )
 }
 
 /// Connections grouped by program for the Network tab, programs sorted by name. `filter` matches the program, the
-/// hostname or the IP, ignoring case.
+/// hostname, the IP, the country code or the network owner, ignoring case.
 fn network_groups<'a>(
     connections: &'a [crate::connections::LiveConnection],
     filter: &str,
@@ -178,7 +202,15 @@ fn network_groups<'a>(
                 .hostname
                 .as_deref()
                 .is_some_and(|h| h.to_lowercase().contains(&filter))
-            || conn.remote.ip().to_string().contains(&filter);
+            || conn.remote.ip().to_string().contains(&filter)
+            || conn.geo.as_ref().is_some_and(|g| {
+                g.country
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase() == filter)
+                    || g.org
+                        .as_deref()
+                        .is_some_and(|o| o.to_lowercase().contains(&filter))
+            });
         if !matches {
             continue;
         }
@@ -2543,7 +2575,7 @@ mod app {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.network_filter)
-                        .hint_text("Search program, host or IP")
+                        .hint_text("Search program, host, IP or network")
                         .desired_width(240.0)
                         .margin(pad(SPACE_M, SPACE_S)),
                 );
@@ -2589,11 +2621,20 @@ mod app {
                 });
                 ui.add_space(SPACE_S);
             }
-            if let Some(error) = &state.bytes_error {
+            for note in [&state.bytes_error, &state.geo_error].into_iter().flatten() {
                 ui.horizontal(|ui| {
                     dot(ui, colors().subtle, 3.5);
-                    ui.label(RichText::new(error).size(SMALL).color(colors().muted));
+                    ui.label(RichText::new(note).size(SMALL).color(colors().muted));
                 });
+                ui.add_space(SPACE_S);
+            }
+            if state.geo_on {
+                // DB-IP Lite is CC BY 4.0: credit it wherever its data is shown.
+                ui.label(
+                    RichText::new(crate::geo::ATTRIBUTION)
+                        .size(CAPTION)
+                        .color(colors().subtle),
+                );
                 ui.add_space(SPACE_S);
             }
             if groups.is_empty() {
@@ -3335,6 +3376,7 @@ mod tests {
             first_seen: false,
             opened: std::time::Instant::now(),
             bytes: None,
+            geo: None,
         }
     }
 
@@ -3452,6 +3494,31 @@ mod tests {
             "from :50000 · 42 s · ↑512 B ↓2.0 KB"
         );
         assert!(connection_details(&c, 42).contains("Sent 512 B, received 2.0 KB"));
+    }
+
+    #[test]
+    fn geo_shows_in_summary_details_and_search() {
+        let mut c = conn("curl.exe", None, "1.1.1.1:443");
+        assert!(connection_details(&c, 1).contains("IP databases not installed"));
+        c.geo = Some(crate::geo::Geo::default());
+        assert!(connection_details(&c, 1).contains("unknown country · unknown network"));
+        c.geo = Some(crate::geo::Geo {
+            country: Some("AU".into()),
+            country_name: Some("Australia".into()),
+            asn: Some(13335),
+            org: Some("Cloudflare, Inc.".into()),
+        });
+        assert_eq!(connection_summary(&c, 5), "from :50000 · 5 s · AU");
+        assert!(connection_details(&c, 5).contains("Australia (AU) · AS13335 Cloudflare, Inc."));
+        let list = [c, conn("other.exe", None, "8.8.8.8:53")];
+        let names = |f: &str| -> Vec<String> {
+            network_groups(&list, f)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(names("cloudflare"), ["curl.exe"]);
+        assert_eq!(names("au"), ["curl.exe"]);
     }
 
     #[test]
