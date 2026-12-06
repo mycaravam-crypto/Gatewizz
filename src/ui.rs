@@ -102,6 +102,30 @@ fn age_label(secs: u64) -> String {
     }
 }
 
+/// A byte count in binary units, as Task Manager shows them: `512 B`, `1.2 KB`, `3.4 MB`.
+fn bytes_label(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit + 1 < UNITS.len() {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
+/// The short line after a connection's addresses: local port, age and, with the byte trace on, traffic.
+fn connection_summary(conn: &crate::connections::LiveConnection, secs: u64) -> String {
+    let mut s = format!("from :{} · {}", conn.local.port(), age_label(secs));
+    if let Some((sent, received)) = conn.bytes {
+        s += &format!(" · ↑{} ↓{}", bytes_label(sent), bytes_label(received));
+    }
+    s
+}
+
 /// The hover text for one connection on the Network tab: program, user, addresses and age.
 fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> String {
     let process = match &conn.process {
@@ -122,8 +146,16 @@ fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> S
     } else {
         "Seen before since Gatewizz started"
     };
+    let bytes = match conn.bytes {
+        Some((sent, received)) => format!(
+            "Sent {}, received {} since Gatewizz saw it",
+            bytes_label(sent),
+            bytes_label(received)
+        ),
+        None => "Bytes: start Gatewizz as administrator to count them".into(),
+    };
     format!(
-        "{process}\n{} → {} ({host})\nOpen for {} (counted from when Gatewizz first saw it)\n{seen}",
+        "{process}\n{} → {} ({host})\nOpen for {} (counted from when Gatewizz first saw it)\n{bytes}\n{seen}",
         conn.local,
         conn.remote,
         age_label(secs)
@@ -226,7 +258,7 @@ mod app {
     };
 
     use super::{
-        TrayState, age_label, connection_details, countdown, destination, duration_label,
+        TrayState, connection_details, connection_summary, countdown, destination, duration_label,
         icon_rgba, network_groups, process_ids, program, prompt_scope, unknown_label,
     };
     use crate::approve::{Approvals, Held, Verdict, Window};
@@ -2557,6 +2589,13 @@ mod app {
                 });
                 ui.add_space(SPACE_S);
             }
+            if let Some(error) = &state.bytes_error {
+                ui.horizontal(|ui| {
+                    dot(ui, colors().subtle, 3.5);
+                    ui.label(RichText::new(error).size(SMALL).color(colors().muted));
+                });
+                ui.add_space(SPACE_S);
+            }
             if groups.is_empty() {
                 ui.add_space(SPACE_XL);
                 ui.vertical_centered(|ui| {
@@ -2653,13 +2692,9 @@ mod app {
                                         .color(colors().subtle),
                                     );
                                     ui.label(
-                                        RichText::new(format!(
-                                            "from :{} · {}",
-                                            conn.local.port(),
-                                            age_label(age)
-                                        ))
-                                        .font(mono(SMALL))
-                                        .color(colors().subtle),
+                                        RichText::new(connection_summary(conn, age))
+                                            .font(mono(SMALL))
+                                            .color(colors().subtle),
                                     );
                                     if conn.first_seen {
                                         badge(ui, "New", colors().amber);
@@ -3299,6 +3334,7 @@ mod tests {
             direction: crate::connections::Direction::Outbound,
             first_seen: false,
             opened: std::time::Instant::now(),
+            bytes: None,
         }
     }
 
@@ -3395,6 +3431,27 @@ mod tests {
         assert_eq!(age_label(60), "1 min");
         assert_eq!(age_label(3599), "59 min");
         assert_eq!(age_label(3600 + 5 * 60 + 9), "1 h 5 min");
+    }
+
+    #[test]
+    fn bytes_label_uses_binary_units() {
+        assert_eq!(bytes_label(0), "0 B");
+        assert_eq!(bytes_label(1023), "1023 B");
+        assert_eq!(bytes_label(1229), "1.2 KB");
+        assert_eq!(bytes_label(3 * 1024 * 1024 + 400 * 1024), "3.4 MB");
+        assert_eq!(bytes_label(5 << 40), "5.0 TB");
+    }
+
+    #[test]
+    fn connection_summary_adds_bytes_only_when_counted() {
+        let mut c = conn("curl.exe", None, "93.184.216.34:443");
+        assert_eq!(connection_summary(&c, 42), "from :50000 · 42 s");
+        c.bytes = Some((512, 2048));
+        assert_eq!(
+            connection_summary(&c, 42),
+            "from :50000 · 42 s · ↑512 B ↓2.0 KB"
+        );
+        assert!(connection_details(&c, 42).contains("Sent 512 B, received 2.0 KB"));
     }
 
     #[test]

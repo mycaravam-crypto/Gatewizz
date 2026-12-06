@@ -211,6 +211,8 @@ pub struct LiveConnection {
     pub first_seen: bool,
     /// When the monitor first saw it; for connections already open at startup, when Gatewizz started.
     pub opened: Instant,
+    /// Bytes (sent, received) by the program since Gatewizz saw the connection; `None` when the byte trace is off.
+    pub bytes: Option<(u64, u64)>,
 }
 
 /// What the sampler last saw, shared with the UI.
@@ -224,6 +226,8 @@ pub struct LiveState {
     pub error: Option<String>,
     /// Why the last DNS cache read failed, if it did; hostnames are then missing, connections are not.
     pub dns_error: Option<String>,
+    /// Why byte counts are unavailable (usually: Gatewizz is not running as administrator).
+    pub bytes_error: Option<String>,
     pub sampled: Option<Instant>,
 }
 
@@ -330,6 +334,7 @@ impl Tracker {
                 direction: next[&key],
                 first_seen,
                 opened: now,
+                bytes: None,
             };
             if let Some(suppressed) = self.limiter.check(&key, ConnectionState::Opened, now) {
                 events.push(event(&conn, ConnectionState::Opened, suppressed, time));
@@ -392,6 +397,7 @@ impl Monitor {
     pub fn stop(self) -> Result<(), String> {
         // A failed send only means the thread already returned (its event writer closed); join tells the rest.
         let _ = self.stop.send(());
+        crate::etw::stop();
         self.thread
             .join()
             .map_err(|_| "[monitor] the connection monitor panicked".to_string())
@@ -415,6 +421,15 @@ pub fn start(
             "[configuration] monitor.enabled: the connection monitor runs only on Windows".into(),
         );
     }
+    // Byte counts are optional: without administrator rights the monitor runs as before and the tab says why.
+    let bytes_on = match crate::etw::start() {
+        Ok(()) => true,
+        Err(e) => {
+            live.0.lock().unwrap_or_else(|e| e.into_inner()).bytes_error =
+                Some(format!("Bytes per connection are unavailable: {e}."));
+            false
+        }
+    };
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("monitor".into())
@@ -475,7 +490,17 @@ pub fn start(
                                 return;
                             }
                         }
-                        live.set(tracker.live(), None, dns_error.clone(), now);
+                        let mut list = tracker.live();
+                        if bytes_on {
+                            let pairs: Vec<_> = list
+                                .iter()
+                                .map(|c| crate::etw::pair(c.local, c.remote))
+                                .collect();
+                            for (conn, total) in list.iter_mut().zip(crate::etw::totals(&pairs)) {
+                                conn.bytes = Some(total);
+                            }
+                        }
+                        live.set(list, None, dns_error.clone(), now);
                     }
                     Err(err) => live.set(Vec::new(), Some(err), dns_error.clone(), now),
                 }
