@@ -334,7 +334,10 @@ enum Added {
 }
 
 fn with_rule(text: &str, rule: &firewall::Rule) -> Result<Added, String> {
-    let appended = format!("{text}{}", crate::prompt::rule_toml(rule));
+    let appended = format!(
+        "{text}{}",
+        crate::prompt::rule_toml(rule, "the firewall prompt")
+    );
     if Config::parse(&appended).is_ok() {
         return Ok(Added::Appended(appended));
     }

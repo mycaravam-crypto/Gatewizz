@@ -215,6 +215,8 @@ pub struct LiveConnection {
     pub bytes: Option<(u64, u64)>,
     /// Country and network owner of the remote address; `None` when the IP databases are not installed.
     pub geo: Option<crate::geo::Geo>,
+    /// Signs this connection or its program deserve a look (see [`crate::flags`]).
+    pub flags: Vec<crate::flags::Flag>,
 }
 
 /// What the sampler last saw, shared with the UI.
@@ -260,7 +262,7 @@ impl Live {
 }
 
 /// The program's lower-case file name, the "process" in "process + host" pairs.
-fn program(process: &Process) -> Option<String> {
+pub fn program(process: &Process) -> Option<String> {
     match process {
         Process::Known { image, .. } => Some(
             image
@@ -342,6 +344,7 @@ impl Tracker {
                 opened: now,
                 bytes: None,
                 geo: None,
+                flags: Vec::new(),
             };
             if let Some(suppressed) = self.limiter.check(&key, ConnectionState::Opened, now) {
                 events.push(event(&conn, ConnectionState::Opened, suppressed, time));
@@ -452,6 +455,7 @@ pub fn start(
         .name("monitor".into())
         .spawn(move || {
             let mut tracker = Tracker::new(RATE_WINDOW);
+            let mut enricher = crate::flags::Enricher::new(geo);
             let mut dns = crate::dns::Cache::new(settings.dns_cache_size);
             let mut dns_read: Option<Instant> = None;
             // The last refresh's outcome, shown in the Network tab until a later refresh succeeds.
@@ -517,11 +521,7 @@ pub fn start(
                                 conn.bytes = Some(total);
                             }
                         }
-                        if let Some(db) = &geo {
-                            for conn in &mut list {
-                                conn.geo = Some(db.lookup(conn.remote.ip()));
-                            }
-                        }
+                        enricher.apply(&mut list, crate::signature::check);
                         live.set(list, None, dns_error.clone(), now);
                     }
                     Err(err) => live.set(Vec::new(), Some(err), dns_error.clone(), now),

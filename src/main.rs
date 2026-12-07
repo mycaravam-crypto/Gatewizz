@@ -18,14 +18,17 @@ mod elevate;
 mod etw;
 mod event;
 mod firewall;
+mod flags;
 mod geo;
 mod hold;
+mod netrule;
 mod pipe;
 mod process;
 mod prompt;
 mod proxy;
 mod rules;
 mod service;
+mod signature;
 mod startup;
 mod tls;
 mod ui;
@@ -291,8 +294,9 @@ fn run_proxy(
 }
 
 /// On Windows the tray and approval window own the main thread; Quit, Ctrl+C or console close stop the proxy.
+/// `config_path` is the file rules from the Network tab are added to.
 #[cfg(windows)]
-fn run_with_ui(config: Config) -> Result<(), String> {
+fn run_with_ui(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     let approvals = std::sync::Arc::new(approve::Approvals::new(
         Duration::from_secs(config.approval.timeout_secs),
         config.approval.max_pending,
@@ -309,6 +313,7 @@ fn run_with_ui(config: Config) -> Result<(), String> {
         events_path,
         approvals,
         network,
+        config_path,
         move |quit| {
             run_proxy(&config, Some(queue), live, async move {
                 tokio::select! {
@@ -322,7 +327,7 @@ fn run_with_ui(config: Config) -> Result<(), String> {
 
 /// Elsewhere gatewizz is a console proxy that runs until Ctrl+C.
 #[cfg(not(windows))]
-fn run_with_ui(config: Config) -> Result<(), String> {
+fn run_with_ui(config: Config, _config_path: Option<PathBuf>) -> Result<(), String> {
     // No approval window here, so `approve` rules block (fail closed).
     run_proxy(&config, None, Default::default(), cancelled())
 }
@@ -384,8 +389,9 @@ fn run(command: Command) -> Result<ExitCode, String> {
                     return Ok(ExitCode::SUCCESS);
                 }
             };
-            let config = load(config_path(path, config::data_dir()))?;
-            run_with_ui(config)?;
+            let path = config_path(path, config::data_dir());
+            let config = load(path.clone())?;
+            run_with_ui(config, path)?;
             eprintln!("gatewizz: stopped");
             return Ok(ExitCode::from(EXIT_CANCELLED));
         }
