@@ -178,14 +178,122 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The configuration text to install: the given file, validated; without one, the protected copy when `keep` says
 /// it is the current rule set (the service is installed), so `apply` or `install` without `--config` never wipes
 /// the rules; otherwise the defaults (no rules).
-fn rules_to_apply(config_path: Option<&Path>, keep: bool) -> Result<String, String> {
+///
+/// With a given file and the service installed, the permanent answers the prompt added since the last apply (see
+/// [`pending_file`]) are carried over: appended to the given file itself, so it stays the one place the rules live,
+/// and to the text installed. The second value says what was carried over, for the command's output.
+fn rules_to_apply(config_path: Option<&Path>, keep: bool) -> Result<Rules, String> {
     let given = config_path.map(read_valid).transpose()?;
-    let existing = if keep && given.is_none() {
+    let existing = if keep {
         std::fs::read_to_string(protected_config()).ok()
     } else {
         None
     };
-    Ok(choose_rules(given, existing))
+    let (Some(path), Some(given_text), Some(existing_text)) = (config_path, &given, &existing)
+    else {
+        return Ok(Rules {
+            text: choose_rules(given, existing),
+            note: None,
+            clear_pending: false,
+        });
+    };
+    let pending = parse_self_paths(&std::fs::read_to_string(pending_file()).unwrap_or_default());
+    let carried = carry_prompt_rules(given_text, existing_text, &pending)?;
+    if carried.ids.is_empty() {
+        return Ok(Rules {
+            text: carried.text,
+            note: None,
+            clear_pending: true,
+        });
+    }
+    let ids = carried.ids.join(", ");
+    let note = if carried.appended {
+        write_atomic(path, &carried.text)?;
+        format!(
+            "Kept {} rule(s) from the firewall prompt and added them to {}: {ids}.",
+            carried.ids.len(),
+            path.display()
+        )
+    } else {
+        // The file writes its rules inline, so appending would not parse; rewriting it would drop the user's
+        // comments. The rules stay in force; the user copies them over.
+        format!(
+            "Kept {} rule(s) from the firewall prompt ({ids}); add them to {} by hand, from {}.",
+            carried.ids.len(),
+            path.display(),
+            protected_config().display()
+        )
+    };
+    Ok(Rules {
+        clear_pending: carried.appended,
+        text: carried.text,
+        note: Some(note),
+    })
+}
+
+/// What `apply` or `install` writes to the protected copy.
+struct Rules {
+    text: String,
+    /// What was carried over from the prompt, for the command's output.
+    note: Option<String>,
+    /// The pending prompt rules are now in the user's file: forget them once the protected copy is written.
+    clear_pending: bool,
+}
+
+/// Forgets the pending prompt rules after they reached the user's file. Best effort: if this fails, the next apply
+/// finds them in the file already and adds nothing twice.
+fn clear_pending(rules: &Rules) {
+    if rules.clear_pending {
+        let _ = std::fs::remove_file(pending_file());
+    }
+}
+
+/// The ids of permanent rules the prompt added to the protected copy since the last `apply` or `install` with
+/// `--config`, one per line. Only these are carried over into the user's file, so a rule the user later deletes
+/// from their file stays deleted.
+fn pending_file() -> PathBuf {
+    home().join("prompt-rules.txt")
+}
+
+/// The given configuration with the pending prompt rules from the protected copy added.
+#[derive(Debug, PartialEq)]
+struct Carried {
+    text: String,
+    /// The ids carried over, in file order.
+    ids: Vec<String>,
+    /// Whether each was appended (the user's text and comments stay); `false` if the text had to be rewritten.
+    appended: bool,
+}
+
+/// Adds to `given` each rule of `existing` whose id is in `pending` and not already in `given`.
+fn carry_prompt_rules(given: &str, existing: &str, pending: &[String]) -> Result<Carried, String> {
+    let mut carried = Carried {
+        text: given.to_string(),
+        ids: Vec::new(),
+        appended: true,
+    };
+    if pending.is_empty() {
+        return Ok(carried);
+    }
+    let Ok(existing) = Config::parse(existing) else {
+        return Ok(carried);
+    };
+    let have = Config::parse(given)?.connection_rules;
+    for rule in existing
+        .connection_rules
+        .iter()
+        .filter(|r| pending.contains(&r.id) && !have.iter().any(|h| h.id == r.id))
+    {
+        carried.text = match with_rule(&carried.text, rule)? {
+            Added::Appended(text) => text,
+            Added::Rewritten(text) => {
+                carried.appended = false;
+                text
+            }
+        };
+        carried.ids.push(rule.id.clone());
+    }
+    Ok(carried)
 }
 
 /// `--config` wins; then the existing protected copy; then the defaults.
@@ -314,13 +422,16 @@ fn append_rule(rule: &firewall::Rule) -> Result<(), String> {
     let path = protected_config();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     match with_rule(&text, rule)? {
-        Added::Appended(new) => write_atomic(&path, &new),
+        Added::Appended(new) => write_atomic(&path, &new)?,
         Added::Rewritten(new) => {
             // The rewrite drops comments and layout, so the original is kept next to it.
             write_atomic(&path.with_extension("toml.bak"), &text)?;
-            write_atomic(&path, &new)
+            write_atomic(&path, &new)?
         }
     }
+    // Remembered until the next `apply --config` carries it into the user's own file (see `rules_to_apply`).
+    let pending = std::fs::read_to_string(pending_file()).unwrap_or_default();
+    write_atomic(&pending_file(), &format!("{pending}{}\n", rule.id))
 }
 
 /// A configuration text with one more connection rule.
@@ -358,11 +469,13 @@ fn with_rule(text: &str, rule: &firewall::Rule) -> Result<Added, String> {
 /// right away too. Without the service, apply once.
 pub fn apply(config_path: Option<&Path>) -> Result<String, String> {
     let installed = status()?.is_some();
-    let config_text = rules_to_apply(config_path, installed)?;
-    let config = Config::parse(&config_text)?;
+    let rules = rules_to_apply(config_path, installed)?;
+    let config_text = &rules.text;
+    let config = Config::parse(config_text)?;
     if installed {
         let self_paths = merged_self_paths()?;
-        write_protected(&config_text, &self_paths)?;
+        write_protected(config_text, &self_paths)?;
+        clear_pending(&rules);
         let holding = install_windivert(&config)?;
         let mut all = service_self_paths();
         all.truncate(1);
@@ -371,7 +484,8 @@ pub fn apply(config_path: Option<&Path>) -> Result<String, String> {
         sys::control(RELOAD)?;
         Ok(out
             + "\nThe firewall service keeps these rules current."
-            + &holding.map(|h| format!("\n{h}")).unwrap_or_default())
+            + &holding.map(|h| format!("\n{h}")).unwrap_or_default()
+            + &rules.note.map(|n| format!("\n{n}")).unwrap_or_default())
     } else {
         apply_config(&config, &[current_exe()?])
     }
@@ -399,7 +513,8 @@ pub fn status() -> Result<Option<&'static str>, String> {
 
 #[cfg(windows)]
 pub fn install(config_path: Option<&Path>) -> Result<String, String> {
-    let config_text = rules_to_apply(config_path, true)?;
+    let rules = rules_to_apply(config_path, true)?;
+    let config_text = &rules.text;
     let self_paths = merged_self_paths()?;
     let existed = status()?.is_some();
     if existed {
@@ -408,7 +523,8 @@ pub fn install(config_path: Option<&Path>) -> Result<String, String> {
     }
     let me = std::env::current_exe()
         .map_err(|e| format!("[firewall] cannot locate gatewizz.exe: {e}"))?;
-    write_protected(&config_text, &self_paths)?;
+    write_protected(config_text, &self_paths)?;
+    clear_pending(&rules);
     if !same_file(&me, &protected_exe()) {
         std::fs::copy(&me, protected_exe()).map_err(|e| {
             format!(
@@ -417,17 +533,18 @@ pub fn install(config_path: Option<&Path>) -> Result<String, String> {
             )
         })?;
     }
-    let holding = install_windivert(&Config::parse(&config_text)?)?;
+    let holding = install_windivert(&Config::parse(config_text)?)?;
     if !existed {
         sys::create(&protected_exe())?;
     }
     sys::start()?;
     Ok(format!(
         "Installed the firewall service {NAME}, running from {}. It applies the connection rules now and keeps \
-         them current every {} s; `gatewizz firewall apply --config <path>` changes them.{}",
+         them current every {} s; `gatewizz firewall apply --config <path>` changes them.{}{}",
         home().display(),
         REFRESH.as_secs(),
-        holding.map(|h| format!("\n{h}")).unwrap_or_default()
+        holding.map(|h| format!("\n{h}")).unwrap_or_default(),
+        rules.note.map(|n| format!("\n{n}")).unwrap_or_default()
     ))
 }
 
@@ -1676,6 +1793,71 @@ mod tests {
         assert!(new.starts_with("# Rewritten by the firewall prompt"));
         // A broken protected configuration is refused, never overwritten.
         assert!(with_rule("[firewall\n", &rule).is_err());
+    }
+
+    #[test]
+    fn applying_a_user_file_keeps_pending_prompt_answers() {
+        let user = "# my settings\n[monitor]\nenabled = true\n\n# Added from the Network tab.\n\
+                    [[connection_rules]]\nid = \"network-ask-steam.exe-1\"\nprocess = ['C:\\Steam\\steam.exe']\n\
+                    action = \"ask\"\n";
+        // The protected copy: the user's file as last applied, plus two answers from the prompt.
+        let answer = |id: &str| {
+            format!(
+                "\n# Added from the firewall prompt.\n[[connection_rules]]\nid = \"{id}\"\n\
+                 process = ['C:\\Steam\\steam.exe']\nip = [\"23.38.72.228\"]\naction = \"allow\"\n"
+            )
+        };
+        let protected = format!(
+            "{user}{}{}",
+            answer("prompt-allow-steam.exe-1-1"),
+            answer("prompt-allow-steam.exe-2-2")
+        );
+        let ids = |text: &str| -> Vec<String> {
+            Config::parse(text)
+                .unwrap()
+                .connection_rules
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+
+        // Both pending: appended to the user's text, which stays as it was.
+        let pending = vec![
+            "prompt-allow-steam.exe-1-1".to_string(),
+            "prompt-allow-steam.exe-2-2".to_string(),
+        ];
+        let c = carry_prompt_rules(user, &protected, &pending).unwrap();
+        assert!(c.appended && c.text.starts_with(user));
+        assert_eq!(c.ids, pending);
+        assert_eq!(
+            ids(&c.text),
+            [
+                "network-ask-steam.exe-1",
+                "prompt-allow-steam.exe-1-1",
+                "prompt-allow-steam.exe-2-2"
+            ]
+        );
+
+        // Not pending (carried before, then deleted by the user): stays deleted.
+        let c = carry_prompt_rules(user, &protected, &pending[1..]).unwrap();
+        assert_eq!(c.ids, ["prompt-allow-steam.exe-2-2"]);
+        assert!(!ids(&c.text).contains(&"prompt-allow-steam.exe-1-1".to_string()));
+
+        // Already in the user's file: not added twice.
+        let both = carry_prompt_rules(user, &protected, &pending).unwrap().text;
+        let again = carry_prompt_rules(&both, &protected, &pending).unwrap();
+        assert!(again.ids.is_empty() && again.text == both);
+
+        // Nothing pending: the user's file as it is.
+        let none = carry_prompt_rules(user, &protected, &[]).unwrap();
+        assert!(none.ids.is_empty() && none.text == user && none.appended);
+
+        // Rules written inline cannot take an appended table: the answers stay in force through a rewrite, but
+        // the user's file is not touched (`appended` is false).
+        let inline = "connection_rules = [{ id = \"a\", action = \"block\" }]\n";
+        let c = carry_prompt_rules(inline, &protected, &pending[..1]).unwrap();
+        assert!(!c.appended);
+        assert_eq!(ids(&c.text), ["a", "prompt-allow-steam.exe-1-1"]);
     }
 
     #[test]

@@ -791,6 +791,9 @@ mod app {
         /// What happened to the request, not which rule matched: an approval that was denied or timed out, and a
         /// request refused before any rule (bad CONNECT port, oversized body), were blocked too.
         fn decision(&self) -> &'static str {
+            if self.kind.as_deref() == Some("flag") {
+                return "flag";
+            }
             match self.action {
                 Some(Action::Block) => "block",
                 _ if self.coverage == "blocked" => "block",
@@ -857,7 +860,11 @@ mod app {
                         .name("activity-history".into())
                         .spawn(move || {
                             loop {
-                                if history_tx.send(load_history(&history_path)).is_err() {
+                                let mut rows = load_history(&history_path);
+                                rows.extend(load_firewall_history(&crate::service::home()));
+                                rows.sort_by(|a, b| b.time.cmp(&a.time));
+                                rows.truncate(MAX_HISTORY_ROWS);
+                                if history_tx.send(rows).is_err() {
                                     break;
                                 }
                                 history_ctx.request_repaint();
@@ -1156,7 +1163,8 @@ mod app {
 
     /// Runs `gatewizz firewall apply --config <config>` without a console window and waits. The command asks for
     /// administrator rights itself (UAC); a declined prompt or a failed apply comes back as its last output line.
-    fn apply_rules(config: &Path) -> Result<(), String> {
+    /// On success, the line saying which firewall-prompt answers were carried into the file, if any.
+    fn apply_rules(config: &Path) -> Result<Option<String>, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1167,7 +1175,11 @@ mod app {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Kept "))
+                .map(str::to_string));
         }
         let text = format!(
             "{}\n{}",
@@ -1297,6 +1309,7 @@ mod app {
             "block" if event.action == Some(Action::Approve) => ("Denied", colors().red),
             "block" => ("Blocked", colors().red),
             "approve" => ("Approved", colors().amber),
+            "flag" => ("Flagged", colors().amber),
             _ => ("Unknown", colors().subtle),
         }
     }
@@ -1437,7 +1450,7 @@ mod app {
             }
             for line in contents.lines().rev() {
                 if let Ok(event) = serde_json::from_str::<HistoryEvent>(line)
-                    && event.kind.is_none()
+                    && matches!(event.kind.as_deref(), None | Some("flag"))
                 {
                     rows.push(event);
                     if rows.len() >= MAX_HISTORY_ROWS {
@@ -1450,6 +1463,62 @@ mod app {
         // time order. Newest first; the times are fixed-width UTC, and the stable sort keeps log order within a tie.
         rows.sort_by(|a, b| b.time.cmp(&a.time));
         rows
+    }
+
+    /// Activity rows from the firewall service's log in `dir` (`service.log` and its rotated `.1`): blocked
+    /// connections and answers given in the firewall prompt. A missing or unreadable log gives none.
+    fn load_firewall_history(dir: &Path) -> Vec<HistoryEvent> {
+        ["service.log.1", "service.log"]
+            .iter()
+            .filter_map(|name| std::fs::read_to_string(dir.join(name)).ok())
+            .flat_map(|text| text.lines().filter_map(firewall_row).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// One line of the service log as an Activity row, if it is a block or a prompt answer:
+    /// `<time> blocked: curl.exe -> 1.2.3.4:443 tcp (\device\...\curl.exe)` or
+    /// `<time> prompt decision 3: rule prompt-allow-curl.exe-1-1 added`.
+    fn firewall_row(line: &str) -> Option<HistoryEvent> {
+        let (time, rest) = line.split_once(' ')?;
+        let mut event = HistoryEvent {
+            kind: Some("firewall".into()),
+            time: time.into(),
+            ..Default::default()
+        };
+        if let Some(rest) = rest.strip_prefix("blocked: ") {
+            let (program, rest) = rest.split_once(" -> ")?;
+            let (dest, rest) = rest.split_once(' ')?;
+            let (host, port) = dest.rsplit_once(':')?;
+            event.host = host.trim_matches(['[', ']']).into();
+            event.port = port.parse().ok()?;
+            event.process = HistoryProcess::Known {
+                image: rest
+                    .split_once(" (")
+                    .map_or(program, |(_, path)| path.trim_end_matches(')'))
+                    .into(),
+            };
+            event.action = Some(Action::Block);
+            event.reason = Some("Blocked by a firewall rule".into());
+        } else {
+            let (_, rest) = rest
+                .strip_prefix("prompt decision ")?
+                .split_once(": rule ")?;
+            let id = rest.strip_suffix(" added")?;
+            // `prompt-<allow|block>-<program>-<n>-<n>`
+            let (verb, rest) = id.strip_prefix("prompt-")?.split_once('-')?;
+            let program = rest.rsplitn(3, '-').nth(2)?;
+            event.action = Some(if verb == "allow" {
+                Action::Allow
+            } else {
+                Action::Block
+            });
+            event.process = HistoryProcess::Known {
+                image: program.into(),
+            };
+            event.rule = Some(id.into());
+            event.reason = Some("Your answer in the firewall prompt".into());
+        }
+        Some(event)
     }
 
     /// CSV-escapes one metadata field. Quotes are doubled and the field is always quoted.
@@ -1471,7 +1540,12 @@ mod app {
                     || format!("{} {}", event.host, event.process_name())
                         .to_lowercase()
                         .contains(&needle);
-                text_match && (decision == "all" || event.decision() == decision)
+                let decision_match = match decision {
+                    "all" => true,
+                    "firewall" => event.kind.as_deref() == Some("firewall"),
+                    d => event.decision() == d,
+                };
+                text_match && decision_match
             })
             .collect()
     }
@@ -2963,7 +3037,8 @@ mod app {
             let (tx, ctx) = (self.rule_tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let outcome = match apply_rules(&path) {
-                    Ok(()) => (true, format!("{what}: applied")),
+                    Ok(None) => (true, format!("{what}: applied")),
+                    Ok(Some(kept)) => (true, format!("{what}: applied. {kept}")),
                     Err(e) => (
                         false,
                         format!(
@@ -2996,6 +3071,14 @@ mod app {
                 ("allow", "Allowed", count("allow")),
                 ("block", "Blocked", count("block")),
                 ("approve", "Approved", count("approve")),
+                (
+                    "firewall",
+                    "Firewall",
+                    rows.iter()
+                        .filter(|e| e.kind.as_deref() == Some("firewall"))
+                        .count(),
+                ),
+                ("flag", "Flags", count("flag")),
             ];
             let filtered = filter_history(rows, &self.history_filter, &self.history_decision);
 
@@ -3180,13 +3263,22 @@ mod app {
             } else {
                 &event.path
             };
-            let mut rows = vec![
-                ("Time", when.as_str()),
-                ("Method", event.method.as_str()),
-                ("Path", path),
-                ("Coverage", event.coverage.as_str()),
-                ("Rule", event.rule.as_deref().unwrap_or("Default action")),
-            ];
+            let source = match event.kind.as_deref() {
+                Some("firewall") => "Firewall service",
+                Some(_) => "Connection monitor",
+                None => "Proxy",
+            };
+            let mut rows = vec![("Time", when.as_str()), ("Source", source)];
+            if event.kind.is_none() {
+                rows.extend([
+                    ("Method", event.method.as_str()),
+                    ("Path", path),
+                    ("Coverage", event.coverage.as_str()),
+                ]);
+            }
+            if event.kind.is_none() || event.rule.is_some() {
+                rows.push(("Rule", event.rule.as_deref().unwrap_or("Default action")));
+            }
             if let Some(model) = &event.model {
                 rows.push(("Model", model));
             }
@@ -3484,6 +3576,45 @@ mod app {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].host, "example.com");
             assert_eq!(rows[0].process_name(), "curl.exe");
+        }
+
+        #[test]
+        fn firewall_log_lines_become_activity_rows() {
+            let block = firewall_row(
+                r"2026-12-07T18:04:37.462Z blocked: steamwebhelper.exe -> 23.38.72.228:443 tcp (\device\harddiskvolume3\steam\steamwebhelper.exe)",
+            )
+            .unwrap();
+            assert_eq!(block.kind.as_deref(), Some("firewall"));
+            assert_eq!((block.host.as_str(), block.port), ("23.38.72.228", 443));
+            assert_eq!(block.process_name(), "steamwebhelper.exe");
+            assert_eq!(block.decision(), "block");
+            let v6 =
+                firewall_row("2026-12-07T18:04:37.462Z blocked: a.exe -> [::1]:80 tcp (a.exe)")
+                    .unwrap();
+            assert_eq!(v6.host, "::1");
+
+            let answer = firewall_row(
+                "2026-12-07T18:04:51.689Z prompt decision 1: rule prompt-allow-steam-web.exe-1796666691-1 added",
+            )
+            .unwrap();
+            assert_eq!(answer.decision(), "allow");
+            assert_eq!(answer.process_name(), "steam-web.exe");
+            assert_eq!(
+                answer.rule.as_deref(),
+                Some("prompt-allow-steam-web.exe-1796666691-1")
+            );
+            let deny =
+                firewall_row("t prompt decision 2: rule prompt-block-x.exe-1-2 added").unwrap();
+            assert_eq!(deny.decision(), "block");
+
+            // Other lines (start, applied filters, failed decisions) are not activity.
+            for line in [
+                "2026-12-07T18:02:48.533Z starting",
+                "2026-12-07T18:02:48.544Z Applied 4 Windows filter(s) for 0 connection rule(s)",
+                "t prompt decision 3: the rule would not be valid",
+            ] {
+                assert!(firewall_row(line).is_none(), "{line}");
+            }
         }
 
         fn history_rows() -> Vec<HistoryEvent> {
