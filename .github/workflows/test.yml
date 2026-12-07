@@ -44,6 +44,12 @@ jobs:
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           "GATEWIZZ_WINDIVERT_DIR=$(Join-Path $env:RUNNER_TEMP 'WinDivert-2.2.2-A\x64')" >> $env:GITHUB_ENV
+      # DB-IP Lite for the country/network lookup: the test suite opens the real files (geo::tests).
+      - name: Fetch DB-IP Lite
+        shell: bash
+        run: |
+          .github/scripts/fetch-dbip.sh "$RUNNER_TEMP/geo"
+          echo "GATEWIZZ_GEO_DIR=$(cygpath -w "$RUNNER_TEMP/geo")" >> "$GITHUB_ENV"
       - run: cargo test --locked
       # The release binary, so a PR that breaks the shipping build fails here rather than after merge.
       - run: cargo build --release --locked

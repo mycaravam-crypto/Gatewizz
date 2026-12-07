@@ -18,7 +18,7 @@ notepad install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-[`scripts/install.ps1`](scripts/install.ps1) downloads the latest [release](https://github.com/mycaravam-crypto/Gatewizz/releases), verifies `gatewizz.exe` against `SHA256SUMS.txt`, installs it to `%LOCALAPPDATA%\Programs\Gatewizz` and creates `%LOCALAPPDATA%\gatewizz\gatewizz.toml` from the example without overwriting an existing one. Run it again to update. To install the optional WinDivert files needed for `[firewall] hold = true`, run `.\install.ps1 -WithWinDivert` from the directory containing the downloaded installer. This option is not needed for the default block-then-ask firewall.
+[`scripts/install.ps1`](scripts/install.ps1) downloads the latest [release](https://github.com/mycaravam-crypto/Gatewizz/releases), verifies `gatewizz.exe` against `SHA256SUMS.txt`, installs it to `%LOCALAPPDATA%\Programs\Gatewizz` and creates `%LOCALAPPDATA%\gatewizz\gatewizz.toml` from the example without overwriting an existing one. It also installs the DB-IP Lite IP databases attached to the release, verified the same way, which the Network tab uses offline for each connection's country and network owner. Run it again to update. To install the optional WinDivert files needed for `[firewall] hold = true`, run `.\install.ps1 -WithWinDivert` from the directory containing the downloaded installer. This option is not needed for the default block-then-ask firewall.
 
 ## Quick start
 
@@ -41,7 +41,7 @@ The proxy variables apply only to this window and its children; Windows-wide pro
 - **Rules:** match host, process, path prefix, detected secret kind or AI traffic; actions are `allow`, `block` and `approve`. Block wins over approval, and nothing is sent upstream before a decision.
 - **Approvals:** held requests appear in the tray app with program, host and rule: allow once, deny, or allow the program for N minutes. Timeouts block.
 - **HTTPS inspection (opt-in):** by default HTTPS is a blind tunnel. With `[tls] intercept = true` and `gatewizz ca install`, a per-user local CA (key protected by DPAPI) lets gatewizz inspect request content. Pinned or mutual-TLS hosts stay tunnels via `tunnel_hosts`.
-- **Connection monitor (opt-in, `[monitor] enabled = true`):** the **Network** tab shows every TCP connection on the machine by program, hostname and port, and flags a program's first connection to a host.
+- **Connection monitor (opt-in, `[monitor] enabled = true`):** the **Network** tab shows every TCP connection on the machine by program, hostname and port, with its country and network owner (offline, from DB-IP Lite) and, when run as administrator, bytes sent and received. It flags a program's first connection to a host.
 - **Connection firewall (opt-in, administrator):** `[[connection_rules]]` by program, address, port and protocol, enforced by the `gatewizz-fw` service from `%ProgramFiles%\Gatewizz`. `ask` rules put blocked connections into the tray's approval queue: allow once, for a while or always, or deny; with `[firewall] hold = true` (opt-in; install with `-WithWinDivert`), new TCP connections wait for your answer instead of failing their first attempt. Manage it with `gatewizz firewall install|apply|status|remove`.
 - **Activity history:** recent decisions from the event log, filterable by host, program and decision, and copyable as CSV.
 
@@ -73,3 +73,5 @@ CI also builds and tests on Windows, smoke-tests the release binary, scans depen
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+Releases also ship third-party files under their own licences: WinDivert (LGPL v3 / GPL v2, `WinDivert-LICENSE.txt`) and the DB-IP Lite databases (IP Geolocation by [DB-IP](https://db-ip.com), CC BY 4.0, `DBIP-LICENSE.txt`).

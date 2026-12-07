@@ -18,6 +18,7 @@ mod elevate;
 mod etw;
 mod event;
 mod firewall;
+mod geo;
 mod hold;
 mod pipe;
 mod process;
