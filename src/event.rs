@@ -98,6 +98,21 @@ fn is_zero(n: &u32) -> bool {
 pub enum Record {
     Request(Event),
     Connection(ConnectionEvent),
+    Flag(FlagEvent),
+}
+
+/// A program got a suspicious-connection flag for the first time since Gatewizz started (see `flags`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlagEvent {
+    /// Always `"flag"`.
+    pub kind: &'static str,
+    pub time: String,
+    pub process: Process,
+    /// The hostname, or the address when none is known.
+    pub host: String,
+    pub port: u16,
+    /// The flag's label, e.g. `Unsigned` or `New country DE`.
+    pub reason: String,
 }
 
 impl From<Event> for Record {

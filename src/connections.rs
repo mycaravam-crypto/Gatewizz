@@ -389,6 +389,36 @@ fn event(
     }
 }
 
+/// A record for each suspicious flag a program shows for the first time, so the Activity tab keeps a trail of
+/// them. `seen` holds (program path, flag label) pairs already logged.
+// ponytail: `seen` grows with distinct program/flag pairs for the whole run; bound it if that ever matters.
+fn new_flags(
+    list: &[LiveConnection],
+    seen: &mut std::collections::HashSet<(String, String)>,
+    time: &str,
+) -> Vec<crate::event::FlagEvent> {
+    let mut out = Vec::new();
+    for conn in list {
+        let path = program(&conn.process).unwrap_or_default();
+        for flag in conn.flags.iter().filter(|f| f.suspicious()) {
+            if seen.insert((path.clone(), flag.label())) {
+                out.push(crate::event::FlagEvent {
+                    kind: "flag",
+                    time: time.to_string(),
+                    process: conn.process.clone(),
+                    host: conn
+                        .hostname
+                        .clone()
+                        .unwrap_or_else(|| conn.remote.ip().to_string()),
+                    port: conn.remote.port(),
+                    reason: flag.label(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Settings from `[monitor]`.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -456,6 +486,7 @@ pub fn start(
         .spawn(move || {
             let mut tracker = Tracker::new(RATE_WINDOW);
             let mut enricher = crate::flags::Enricher::new(geo);
+            let mut flagged = std::collections::HashSet::new();
             let mut dns = crate::dns::Cache::new(settings.dns_cache_size);
             let mut dns_read: Option<Instant> = None;
             // The last refresh's outcome, shown in the Network tab until a later refresh succeeds.
@@ -522,6 +553,11 @@ pub fn start(
                             }
                         }
                         enricher.apply(&mut list, crate::signature::check);
+                        for record in new_flags(&list, &mut flagged, &time) {
+                            if events.blocking_send(Record::Flag(record)).is_err() {
+                                return;
+                            }
+                        }
                         live.set(list, None, dns_error.clone(), now);
                     }
                     Err(err) => live.set(Vec::new(), Some(err), dns_error.clone(), now),
