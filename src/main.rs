@@ -15,6 +15,7 @@ mod detect;
 mod divert;
 mod dns;
 mod elevate;
+mod etw;
 mod event;
 mod firewall;
 mod hold;
