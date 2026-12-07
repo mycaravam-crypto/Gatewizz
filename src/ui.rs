@@ -1156,7 +1156,8 @@ mod app {
 
     /// Runs `gatewizz firewall apply --config <config>` without a console window and waits. The command asks for
     /// administrator rights itself (UAC); a declined prompt or a failed apply comes back as its last output line.
-    fn apply_rules(config: &Path) -> Result<(), String> {
+    /// On success, the line saying which firewall-prompt answers were carried into the file, if any.
+    fn apply_rules(config: &Path) -> Result<Option<String>, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1167,7 +1168,11 @@ mod app {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Kept "))
+                .map(str::to_string));
         }
         let text = format!(
             "{}\n{}",
@@ -2963,7 +2968,8 @@ mod app {
             let (tx, ctx) = (self.rule_tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let outcome = match apply_rules(&path) {
-                    Ok(()) => (true, format!("{what}: applied")),
+                    Ok(None) => (true, format!("{what}: applied")),
+                    Ok(Some(kept)) => (true, format!("{what}: applied. {kept}")),
                     Err(e) => (
                         false,
                         format!(
