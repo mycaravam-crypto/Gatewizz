@@ -177,8 +177,14 @@ fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> S
         ),
         None => "Bytes: start Gatewizz as administrator to count them".into(),
     };
+    let flags: String = conn
+        .flags
+        .iter()
+        .map(|f| format!("\n⚑ {}: {}", f.label(), f.why()))
+        .collect();
     format!(
-        "{process}\n{} → {} ({host})\n{}\nOpen for {} (counted from when Gatewizz first saw it)\n{bytes}\n{seen}",
+        "{process}\n{} → {} ({host})\n{}\nOpen for {} (counted from when Gatewizz first saw it)\n{bytes}\n{seen}{flags}\
+         \nRight-click to add a firewall rule",
         conn.local,
         conn.remote,
         geo_details(conn.geo.as_ref()),
@@ -186,15 +192,40 @@ fn connection_details(conn: &crate::connections::LiveConnection, secs: u64) -> S
     )
 }
 
+/// Whether a connection has a flag worth a look on its own (see [`crate::flags::Flag::suspicious`]).
+fn flagged(conn: &crate::connections::LiveConnection) -> bool {
+    conn.flags.iter().any(crate::flags::Flag::suspicious)
+}
+
+/// The program-level flags of a group, once each, for its header.
+fn group_flags(list: &[&crate::connections::LiveConnection]) -> Vec<crate::flags::Flag> {
+    let mut flags: Vec<crate::flags::Flag> = Vec::new();
+    for flag in list
+        .iter()
+        .flat_map(|c| &c.flags)
+        .filter(|f| f.program_level())
+    {
+        if !flags.contains(flag) {
+            flags.push(flag.clone());
+        }
+    }
+    flags
+}
+
 /// Connections grouped by program for the Network tab, programs sorted by name. `filter` matches the program, the
-/// hostname, the IP, the country code or the network owner, ignoring case.
+/// hostname, the IP, the country code or the network owner, ignoring case. `flagged_only` keeps only connections
+/// with a flag worth a look.
 fn network_groups<'a>(
     connections: &'a [crate::connections::LiveConnection],
     filter: &str,
+    flagged_only: bool,
 ) -> Vec<(String, Vec<&'a crate::connections::LiveConnection>)> {
     let filter = filter.trim().to_lowercase();
     let mut groups: Vec<(String, Vec<&crate::connections::LiveConnection>)> = Vec::new();
     for conn in connections {
+        if flagged_only && !flagged(conn) {
+            continue;
+        }
         let name = program(&conn.process);
         let matches = filter.is_empty()
             || name.to_lowercase().contains(&filter)
@@ -291,11 +322,13 @@ mod app {
 
     use super::{
         TrayState, connection_details, connection_summary, countdown, destination, duration_label,
-        icon_rgba, network_groups, process_ids, program, prompt_scope, unknown_label,
+        flagged, group_flags, icon_rgba, network_groups, process_ids, program, prompt_scope,
+        unknown_label,
     };
     use crate::approve::{Approvals, Held, Verdict, Window};
     use crate::connections::{Direction, Live};
     use crate::firewall::RuleAction;
+    use crate::netrule::Scope;
     use crate::pipe;
     use crate::process::Process;
     use crate::prompt::{Decision, Inbox, Lasting, Message, Notice};
@@ -511,6 +544,7 @@ mod app {
         events_path: Option<PathBuf>,
         approvals: Arc<Approvals>,
         network: Option<Arc<Live>>,
+        config_path: Option<PathBuf>,
         proxy: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let (quit, stop) = tokio::sync::oneshot::channel();
@@ -540,6 +574,7 @@ mod app {
                     events_path,
                     approvals,
                     network,
+                    config_path,
                     quit,
                     stop,
                     proxy,
@@ -606,6 +641,13 @@ mod app {
         /// The connection monitor's live list, when `[monitor] enabled` (#57).
         network: Option<Arc<Live>>,
         network_filter: String,
+        /// Show only connections with a flag worth a look.
+        network_flagged: bool,
+        /// The configuration file rules from the Network tab are added to; `None` when Gatewizz runs on defaults.
+        config_path: Option<PathBuf>,
+        /// `firewall apply` outcomes for rules added from the Network tab: (ok, message).
+        rule_tx: Sender<(bool, String)>,
+        rule_rx: Receiver<(bool, String)>,
         /// The firewall service's prompt (#59): connections blocked by an `ask` rule, answered over the pipe. The
         /// client keeps connecting while the app runs; without the service there is simply nothing to ask.
         firewall: pipe::Client,
@@ -767,12 +809,14 @@ mod app {
             events_path: Option<PathBuf>,
             approvals: Arc<Approvals>,
             network: Option<Arc<Live>>,
+            config_path: Option<PathBuf>,
             quit: tokio::sync::oneshot::Sender<()>,
             stop: tokio::sync::oneshot::Receiver<()>,
             proxy: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> Result<(), String>
             + Send
             + 'static,
         ) -> Result<Self, String> {
+            let (rule_tx, rule_rx) = mpsc::channel();
             set_colors(system_palette());
             let icons_available = setup_style(&cc.egui_ctx);
             let geometry_path = geometry_path();
@@ -893,6 +937,10 @@ mod app {
                 csv_copied: None,
                 network,
                 network_filter: String::new(),
+                network_flagged: false,
+                config_path,
+                rule_tx,
+                rule_rx,
                 firewall,
                 firewall_events,
                 firewall_connected: false,
@@ -1034,14 +1082,107 @@ mod app {
         painter.galley(pos, galley, color);
     }
 
-    fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         let width = ui
             .painter()
             .layout_no_wrap(text.to_owned(), semibold(CAPTION), color)
             .size()
             .x;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width + 16.0, 22.0), Sense::hover());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width + 16.0, 22.0), Sense::hover());
         paint_badge(ui.painter(), rect, text, color);
+        response
+    }
+
+    /// The right-click menu on a Network row: firewall rules for this program, to this host or everywhere. Returns
+    /// the rule picked, if any.
+    fn rule_menu(
+        ui: &mut egui::Ui,
+        conn: &crate::connections::LiveConnection,
+    ) -> Option<crate::firewall::Rule> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        if crate::netrule::rule(conn, RuleAction::Block, Scope::Host, stamp).is_none() {
+            ui.label(
+                RichText::new("No rule possible: the program is unknown")
+                    .size(SMALL)
+                    .color(colors().muted),
+            );
+            return None;
+        }
+        let target = conn
+            .hostname
+            .clone()
+            .unwrap_or_else(|| conn.remote.ip().to_string());
+        caption(
+            ui,
+            &format!(
+                "FIREWALL RULE FOR {}",
+                program(&conn.process).to_uppercase()
+            ),
+        );
+        let mut picked = None;
+        for (label, action, scope) in [
+            (format!("Block → {target}"), RuleAction::Block, Scope::Host),
+            (format!("Ask → {target}"), RuleAction::Ask, Scope::Host),
+            (format!("Allow → {target}"), RuleAction::Allow, Scope::Host),
+            (
+                "Block everywhere".to_string(),
+                RuleAction::Block,
+                Scope::Anywhere,
+            ),
+            (
+                "Ask everywhere".to_string(),
+                RuleAction::Ask,
+                Scope::Anywhere,
+            ),
+        ] {
+            if ui.button(label).clicked() {
+                picked = crate::netrule::rule(conn, action, scope, stamp);
+                ui.close();
+            }
+        }
+        ui.label(
+            RichText::new(
+                "Added to your configuration, then applied: Windows asks for administrator rights.",
+            )
+            .size(SMALL)
+            .color(colors().subtle),
+        );
+        picked
+    }
+
+    /// Runs `gatewizz firewall apply --config <config>` without a console window and waits. The command asks for
+    /// administrator rights itself (UAC); a declined prompt or a failed apply comes back as its last output line.
+    fn apply_rules(config: &Path) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let out = std::process::Command::new(exe)
+            .args(["firewall", "apply", "--config"])
+            .arg(config)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Err(text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map_or_else(
+                || format!("exit code {:?}", out.status.code()),
+                str::to_string,
+            ))
     }
 
     /// Single-line text cut to `rect`'s width with an ellipsis, vertically centred.
@@ -2569,8 +2710,13 @@ mod app {
             // The sampler updates about once a second; follow it while this tab is visible.
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             let state = live.snapshot();
-            let groups = network_groups(&state.connections, &self.network_filter);
+            let groups = network_groups(
+                &state.connections,
+                &self.network_filter,
+                self.network_flagged,
+            );
             let new = state.connections.iter().filter(|c| c.first_seen).count();
+            let flagged_count = state.connections.iter().filter(|c| flagged(c)).count();
 
             ui.horizontal(|ui| {
                 ui.add(
@@ -2580,9 +2726,18 @@ mod app {
                         .margin(pad(SPACE_M, SPACE_S)),
                 );
                 ui.add_space(SPACE_S);
+                if chip(ui, "Flagged only", self.network_flagged)
+                    .on_hover_text(
+                        "Only connections with a flag worth a look (hover a row for why)",
+                    )
+                    .clicked()
+                {
+                    self.network_flagged = !self.network_flagged;
+                }
+                ui.add_space(SPACE_S);
                 ui.label(
                     RichText::new(format!(
-                        "{} connections · {} programs · {new} new",
+                        "{} connections · {} programs · {new} new · {flagged_count} flagged",
                         state.connections.len(),
                         groups.len()
                     ))
@@ -2643,10 +2798,12 @@ mod app {
                     check_icon(ui, colors().green, 40.0);
                     ui.add_space(SPACE_S);
                     ui.label(
-                        RichText::new(if self.network_filter.trim().is_empty() {
-                            "No outgoing connections right now."
-                        } else {
+                        RichText::new(if !self.network_filter.trim().is_empty() {
                             "No connection matches the search."
+                        } else if self.network_flagged {
+                            "No flagged connections right now."
+                        } else {
+                            "No outgoing connections right now."
                         })
                         .size(BODY)
                         .color(colors().muted),
@@ -2654,6 +2811,8 @@ mod app {
                 });
                 return;
             }
+            // A rule picked from a row's menu; added after the list is drawn, when `self` is free again.
+            let mut pending: Option<crate::firewall::Rule> = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -2684,6 +2843,14 @@ mod app {
                                             .font(mono(CAPTION))
                                             .color(colors().subtle),
                                     );
+                                }
+                                for flag in group_flags(list) {
+                                    let color = if flag.severe() {
+                                        colors().red
+                                    } else {
+                                        colors().amber
+                                    };
+                                    badge(ui, &flag.label(), color).on_hover_text(flag.why());
                                 }
                             });
                             ui.add_space(SPACE_S);
@@ -2740,14 +2907,73 @@ mod app {
                                     if conn.first_seen {
                                         badge(ui, "New", colors().amber);
                                     }
+                                    for flag in conn.flags.iter().filter(|f| !f.program_level()) {
+                                        let color = if flag.suspicious() {
+                                            colors().amber
+                                        } else {
+                                            colors().subtle
+                                        };
+                                        badge(ui, &flag.label(), color);
+                                    }
                                 })
                                 .response
-                                .on_hover_text(connection_details(conn, age));
+                                .interact(egui::Sense::click())
+                                .on_hover_text(connection_details(conn, age))
+                                .context_menu(|ui| {
+                                    if let Some(rule) = rule_menu(ui, conn) {
+                                        pending = Some(rule);
+                                    }
+                                });
                             }
                         });
                         ui.add_space(SPACE_S);
                     }
                 });
+            if let Some(rule) = pending {
+                self.add_rule(ui.ctx(), rule);
+            }
+        }
+
+        /// Appends a rule from the Network tab to the configuration file, then runs `gatewizz firewall apply` in the
+        /// background (it asks for administrator rights through UAC). The outcome shows in the status bar.
+        fn add_rule(&mut self, ctx: &egui::Context, rule: crate::firewall::Rule) {
+            let what = crate::netrule::describe(&rule);
+            let Some(path) = self.config_path.clone() else {
+                self.firewall_result = Some((
+                    Instant::now(),
+                    false,
+                    format!(
+                        "{what}: Gatewizz runs without a configuration file, so there is nowhere to add the rule"
+                    ),
+                ));
+                return;
+            };
+            if let Err(e) = crate::netrule::add_to_file(&path, &rule) {
+                self.firewall_result = Some((Instant::now(), false, format!("{what}: {e}")));
+                return;
+            }
+            self.firewall_result = Some((
+                Instant::now(),
+                true,
+                format!(
+                    "{what}: added to {}; applying, approve the Windows prompt",
+                    path.display()
+                ),
+            ));
+            let (tx, ctx) = (self.rule_tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let outcome = match apply_rules(&path) {
+                    Ok(()) => (true, format!("{what}: applied")),
+                    Err(e) => (
+                        false,
+                        format!(
+                            "{what} is in your configuration but not applied ({e}); run `gatewizz firewall apply`"
+                        ),
+                    ),
+                };
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            });
         }
 
         fn empty_history_message(&self) -> &'static str {
@@ -3034,6 +3260,9 @@ mod app {
                     Wake::Tray(_) => {}
                     Wake::Menu(event) => self.on_menu(ctx, &event),
                 }
+            }
+            while let Ok((ok, message)) = self.rule_rx.try_recv() {
+                self.firewall_result = Some((Instant::now(), ok, message));
             }
             while let Ok(event) = self.firewall_events.try_recv() {
                 match event {
@@ -3377,6 +3606,7 @@ mod tests {
             opened: std::time::Instant::now(),
             bytes: None,
             geo: None,
+            flags: Vec::new(),
         }
     }
 
@@ -3391,14 +3621,14 @@ mod tests {
             conn(r"C:\a\curl.exe", None, "1.1.1.1:443"),
             conn(r"C:\b\Zed.exe", Some("cdn.example.net"), "151.101.1.1:443"),
         ];
-        let groups = network_groups(&list, "");
+        let groups = network_groups(&list, "", false);
         let names: Vec<_> = groups.iter().map(|(n, l)| (n.as_str(), l.len())).collect();
         assert_eq!(names, [("curl.exe", 1), ("Zed.exe", 2)]);
-        assert_eq!(network_groups(&list, "ZED")[0].1.len(), 2);
-        assert_eq!(network_groups(&list, "Example.NET")[0].1.len(), 1);
-        let by_ip = network_groups(&list, "1.1.1.1");
+        assert_eq!(network_groups(&list, "ZED", false)[0].1.len(), 2);
+        assert_eq!(network_groups(&list, "Example.NET", false)[0].1.len(), 1);
+        let by_ip = network_groups(&list, "1.1.1.1", false);
         assert_eq!((by_ip.len(), by_ip[0].0.as_str()), (1, "curl.exe"));
-        assert!(network_groups(&list, "nothing").is_empty());
+        assert!(network_groups(&list, "nothing", false).is_empty());
     }
 
     #[test]
@@ -3512,7 +3742,7 @@ mod tests {
         assert!(connection_details(&c, 5).contains("Australia (AU) · AS13335 Cloudflare, Inc."));
         let list = [c, conn("other.exe", None, "8.8.8.8:53")];
         let names = |f: &str| -> Vec<String> {
-            network_groups(&list, f)
+            network_groups(&list, f, false)
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect()

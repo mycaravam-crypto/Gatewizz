@@ -237,7 +237,7 @@ impl Outstanding {
 
 /// The text a permanent rule adds to the protected configuration: one `[[connection_rules]]` table, appended so
 /// the user's own text and comments stay as they are.
-pub fn rule_toml(rule: &Rule) -> String {
+pub fn rule_toml(rule: &Rule, source: &str) -> String {
     #[derive(Serialize)]
     struct File<'a> {
         connection_rules: [&'a Rule; 1],
@@ -246,7 +246,7 @@ pub fn rule_toml(rule: &Rule) -> String {
         connection_rules: [rule],
     })
     .expect("rules always serialize");
-    format!("\n# Added from the firewall prompt.\n{body}")
+    format!("\n# Added from {source}.\n{body}")
 }
 
 /// The tray app forgets a notice this much before the service does, so an answer never arrives just too late.
@@ -500,7 +500,7 @@ mod tests {
             .answer(&decision(n.id, Lasting::Always), now, SystemTime::now())
             .unwrap();
         let existing = "# my rules\n[firewall]\ndefault = \"ask\"\n";
-        let combined = format!("{existing}{}", rule_toml(&c.rule));
+        let combined = format!("{existing}{}", rule_toml(&c.rule, "the firewall prompt"));
         let config = crate::config::Config::parse(&combined).unwrap();
         assert_eq!(config.connection_rules, std::slice::from_ref(&c.rule));
         assert!(
@@ -512,7 +512,7 @@ mod tests {
             "[firewall]\ndefault = \"ask\"",
             "[firewall]\ndefault = \"ask\" # trailing comment",
         ] {
-            let combined = format!("{tail}{}", rule_toml(&c.rule));
+            let combined = format!("{tail}{}", rule_toml(&c.rule, "the firewall prompt"));
             let rules = crate::config::Config::parse(&combined)
                 .unwrap()
                 .connection_rules;
