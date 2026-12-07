@@ -203,11 +203,13 @@ impl Limiter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveConnection {
     pub process: Process,
+    pub local: SocketAddr,
     pub remote: SocketAddr,
     pub hostname: Option<String>,
     pub direction: Direction,
     /// The first connection from this program to this host since Gatewizz started.
     pub first_seen: bool,
+    /// When the monitor first saw it; for connections already open at startup, when Gatewizz started.
     pub opened: Instant,
 }
 
@@ -322,6 +324,7 @@ impl Tracker {
             };
             let conn = LiveConnection {
                 process,
+                local: key.local,
                 remote: key.remote,
                 hostname,
                 direction: next[&key],
